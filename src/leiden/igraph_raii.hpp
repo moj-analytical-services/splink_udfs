@@ -7,8 +7,9 @@
 #endif
 namespace sg {
 inline void check(igraph_error_t err) {
-	if (err != IGRAPH_SUCCESS)
+	if (err != IGRAPH_SUCCESS) {
 		throw std::runtime_error(std::string("igraph: ") + igraph_strerror(err));
+	}
 }
 struct ErrorScope {
 	igraph_error_handler_t *previous;
