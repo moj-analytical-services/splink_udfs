@@ -20,13 +20,12 @@ jobs:
       ci_tools_version: main
       extension_name: splink_udfs
 
-  # This compatibility branch targets the upcoming release, whose C++ API
-  # differs from DuckDB 1.x. Keep the existing community ref for stable builds.
+  # The extension uses the 2.0.1 C++ ABI. This does not update the community ref.
   duckdb-2-0-build:
-    name: Build against DuckDB 2.0
+    name: Build against DuckDB 2.0.1
     uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@main
     with:
-      duckdb_version: v2.0-cyanoptera
+      duckdb_version: v2.0.1
       ci_tools_version: main
       extension_name: splink_udfs
       reduced_ci_mode: disabled
@@ -35,7 +34,7 @@ jobs:
     name: Code Quality Check
     uses: duckdb/extension-ci-tools/.github/workflows/_extension_code_quality.yml@main
     with:
-      duckdb_version: v2.0-cyanoptera
+      duckdb_version: v2.0.1
       ci_tools_version: main
       extension_name: splink_udfs
       format_checks: 'format;tidy'
