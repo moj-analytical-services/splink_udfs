@@ -15,6 +15,10 @@
 
 namespace duckdb {
 
+#ifdef SPLINK_ENABLE_LEIDEN
+void RegisterLeiden(ExtensionLoader &loader);
+#endif
+
 using duckdb::ext_phonetic::DoubleMetaphone; // convenience alias
 
 // Define static constexpr members from DoubleMetaphone class
@@ -210,6 +214,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(damerau_set);
 
 	RegisterNgrams(loader);
+#ifdef SPLINK_ENABLE_LEIDEN
+	RegisterLeiden(loader);
+#endif
 }
 
 void SplinkUdfsExtension::Load(ExtensionLoader &loader) {

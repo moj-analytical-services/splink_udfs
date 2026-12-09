@@ -15,13 +15,20 @@ include_directories(src/include)
 
 # ---- sources ----
 set(EXTENSION_SOURCES src/splink_udfs_extension.cpp)
+include(cmake/LeidenEnabled.cmake)
+if(SPLINK_ENABLE_LEIDEN)
+  include(cmake/Leiden.cmake)
+  list(APPEND EXTENSION_SOURCES src/leiden/leiden_scalar.cpp
+       src/leiden/leiden_kernel.cpp src/leiden/memory.cpp)
+endif()
 
 # ---- build targets ----
 build_static_extension(splink_udfs ${EXTENSION_SOURCES})
 
-# WASM escape hatch: bake static libs into the .wasm side-module
+# Bake utf8proc into the side module and match DuckDB-WASM's i64 ABI.
 if(EMSCRIPTEN)
-  set(DUCKDB_EXTENSION_SPLINK_UDFS_LINKED_LIBS $<TARGET_FILE:duckdb_utf8proc>)
+  set(DUCKDB_EXTENSION_SPLINK_UDFS_LINKED_LIBS
+      "$<TARGET_FILE:duckdb_utf8proc> -sWASM_BIGINT")
 
 endif()
 
@@ -34,6 +41,18 @@ target_link_libraries(splink_udfs_extension rapidfuzz::rapidfuzz
                       duckdb_utf8proc)
 target_link_libraries(splink_udfs_loadable_extension rapidfuzz::rapidfuzz
                       duckdb_utf8proc)
+
+if(SPLINK_ENABLE_LEIDEN)
+  option(SPLINK_LEIDEN_DIAGNOSTICS
+         "Expose test-only Leiden concurrency counters" OFF)
+  foreach(target splink_udfs_extension splink_udfs_loadable_extension)
+    target_link_libraries(${target} igraph)
+    target_compile_definitions(
+      ${target}
+      PRIVATE SPLINK_ENABLE_LEIDEN
+              $<$<BOOL:${SPLINK_LEIDEN_DIAGNOSTICS}>:SPLINK_LEIDEN_DIAGNOSTICS>)
+  endforeach()
+endif()
 
 # ---- install ----
 # Also install/export the rapidfuzz target so the export set is complete. (The

@@ -9,3 +9,23 @@ or
 ```bash
 make test_debug
 ```
+
+The `sql_native` directory is registered only on native targets. To verify
+complete Leiden memberships and spill behavior on DuckDB 2.0.1, build the
+extension with `-DSPLINK_LEIDEN_DIAGNOSTICS=ON` (not for distribution) and run
+with `duckdb==2.0.1` and `psutil` installed:
+
+```sh
+python test/native/verify_leiden.py \
+  build/release/extension/splink_udfs/splink_udfs.duckdb_extension \
+  ../splink_graph_udfs/build/splink_graph.duckdb_extension
+```
+
+After building `wasm_eh`, the smoke test takes an installed DuckDB-WASM
+distribution's `dist` directory and the actual side module. For example,
+`@duckdb/duckdb-wasm@1.33.1-dev129.0` contains the DuckDB 2.0.1 engine:
+
+```sh
+node test/wasm/smoke.cjs path/to/node_modules/@duckdb/duckdb-wasm/dist \
+  build/wasm_eh/extension/splink_udfs/splink_udfs.duckdb_extension.wasm
+```
