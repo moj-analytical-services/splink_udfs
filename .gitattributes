@@ -1,0 +1,4 @@
+data/nicknames/*.csv text eol=lf
+data/nicknames/*.json text eol=lf
+test/nicknames/*.csv text eol=lf
+src/include/nicknames/nickname_data.hpp linguist-generated=true
