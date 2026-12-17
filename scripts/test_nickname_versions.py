@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate generation, then optionally exercise a test-only extension with two versions.
+"""Validate generation, then optionally exercise a test-only extension with synthetic versions.
 
 Generate the fixture header with --fixtures test/nicknames/versions.json, build with
 -DSPLINK_NICKNAME_TEST_HEADER=/absolute/path/test-data.hpp, and pass --library/--extension.
@@ -10,13 +10,71 @@ import ast
 import concurrent.futures
 import ctypes as c
 import json
-import tempfile
 import sys
+import tempfile
+import unicodedata
 from pathlib import Path
 import generate_nicknames as g
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "test/nicknames"))
 from duckdb_capi import Database, Result, literal
+
+
+def sigma_context():
+    """Probe Python's Final_Sigma rule, compressing consecutive equal contexts."""
+    ranges = []
+    for cp in range(0x110000):
+        c = chr(cp)
+        # An immediate cased neighbour prevents final sigma. An ignorable
+        # neighbour only prevents it when another cased character follows.
+        if ('AΣ' + c).lower()[1] == 'σ':
+            kind = 1
+        elif ('AΣ' + c + 'A').lower()[1] == 'σ':
+            kind = -1
+        else:
+            kind = 0
+        if not ranges or ranges[-1][1] != kind:
+            ranges.append([cp, kind])
+    return ranges
+
+
+def tiered_checks(path, original_pairs):
+    manifest = path / 'versions.json'
+    config = json.loads(manifest.read_text())
+    snapshot = next(v for v in config['versions'] if v['version'] == 'v2')
+    behavior = json.loads((path / snapshot['behavior']).read_bytes())
+    if unicodedata.unidata_version == behavior['unicode_version']:
+        assert behavior['sigma_context'] == sigma_context()
+    csv_path = path / 'future.csv'
+    future = dict(snapshot, version='v99998', baseline=csv_path.name, source_file='data/nicknames/future.csv')
+
+    def write(rows):
+        data = f'name_a,name_b,tier\n{rows}\n'.encode()
+        csv_path.write_bytes(data)
+        future.update(mapping_count=len(rows.splitlines()), mapping_sha256=g.sha(data))
+
+    for bad in ('a,a,low', 'b,a,medium', 'A,b,high', 'a b,c,low', 'a,b,other',
+                'a,b,low\na,b,high', 'a,c,low\na,b,low'):
+        write(bad)
+        try:
+            g.read_tiered(csv_path, future, behavior)
+        except ValueError:
+            continue
+        raise AssertionError(f'Invalid tiered dictionary accepted: {bad}')
+
+    write('bob,robert,medium')
+    config['versions'].append(future)
+    manifest.write_text(json.dumps(config))
+    _, snapshots = g.load_versions(manifest)
+    assert snapshots['v2'] == original_pairs
+    assert snapshots['v99998'] == {('bob', 'robert'): 2}
+    csv_path.write_bytes(b'name_a,name_b,tier\nbob,robert,low\n')
+    try:
+        g.read_tiered(csv_path, future, behavior)
+    except ValueError as error:
+        assert 'checksum mismatch' in str(error)
+    else:
+        raise AssertionError('Changed tier accepted without updating checksum')
 
 
 def generator_checks():
@@ -36,7 +94,7 @@ def generator_checks():
                 (path / source.name).write_bytes(source.read_bytes())
         config = json.loads((path / 'versions.json').read_text())
         for version in config['versions']:
-            version['behavior'] = str(ROOT / 'data/nicknames/behavior-v1.json')
+            version['behavior'] = str((manifest.parent / version['behavior']).resolve())
         def write():
             (path / 'versions.json').write_text(json.dumps(config))
         def rejected():
@@ -58,7 +116,7 @@ def generator_checks():
         (path / 'fixture-b-add.csv').write_bytes((manifest.parent / 'fixture-b-add.csv').read_bytes())
         config['versions'][0]['behavior_sha256'] = '0' * 64
         write(); rejected()
-    # Import a new version only in a temporary repository; the published manifest stays v1.
+    # Import a new version only in a temporary repository.
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory)
         for source in (ROOT / 'data/nicknames').iterdir():
@@ -95,6 +153,7 @@ def generator_checks():
                 raise AssertionError('Published version overwritten')
         finally:
             g.DATA = old_data
+        tiered_checks(path, states['v2'])
     print('Generation: deterministic; production excludes fixtures; checksum and invalid delta rejection passed')
 
 
@@ -103,6 +162,12 @@ def runtime_checks(library, extension):
     try:
         for db in (a, b):
             db.query('LOAD ' + literal(extension.resolve()))
+        assert a.query("SELECT _nickname_tier('Robert','Bob'), "
+                       "_nickname_tier('Robert','Bob','fixture_tiers')", True)[2] == [['3', '2']]
+        for name, other, score in [('ΑΛΈΞΗΣ-ΓΙΏΡΓΟΣ', 'alexis', 3), ("Α’Σ", 'sigma', 3),
+                                   ("ΑΣ'Α", 'sigmatest', 2), ('Α-Σ', 'compound', 3)]:
+            sql = f"SELECT _nickname_tier({literal(name)}, {literal(other)}, 'fixture_tiers')"
+            assert a.query(sql, True)[2] == [[str(score)]], name
         # The test build's one-entry cache evicts A when B binds. Prepared queries
         # retain A's shared pointer, and both versions execute concurrently.
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -116,6 +181,19 @@ def runtime_checks(library, extension):
                 assert db.query(statement, True)[2] == [['10000']]
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             tasks = [pool.submit(run, a, 'EXECUTE lookup_a'), pool.submit(run, b, 'EXECUTE lookup_b')]
+            for task in tasks:
+                task.result()
+        for db, version, score in [(a, 'v2', 3), (b, 'fixture_tiers', 2)]:
+            db.query(f"""PREPARE check_tiers AS
+                SELECT count(*) FROM (
+                  SELECT CASE WHEN i%2=0 THEN 'Robert' ELSE ' ROBERT ' END AS name FROM range(10000) t(i)
+                ) WHERE _nickname_tier(name, 'Bob', '{version}') = {score}
+                  AND list_contains(_get_nicknames(name, 'medium', '{version}'), 'bob')
+                  AND list_contains(_get_nicknames(name, 'high', '{version}'), 'bob') = ({score}=3)""")
+        # Evict both tiered dictionaries while the prepared statements retain their lookups.
+        a.query("SELECT _get_nicknames('Alice','fixture_a')")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            tasks = [pool.submit(run, db, 'EXECUTE check_tiers') for db in (a, b)]
             for task in tasks:
                 task.result()
         expected = [['[ally]', '[]', '[]', '[caz]', '[bob, rob]', '[bobby, rob]']]

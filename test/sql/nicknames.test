@@ -180,9 +180,10 @@ SELECT _get_nicknames('Robert', 'v' || '1') = _get_nicknames('Robert', 'v1');
 true
 
 query IIII
-SELECT version, upstream_commit, mapping_sha256, mapping_count FROM nickname_lookup_versions();
+SELECT version, upstream_commit, mapping_sha256, mapping_count FROM nickname_lookup_versions() ORDER BY version;
 ----
 v1	945cdc0e4fa428b2f323198e7b13f6a66de74b26	1738f9da93a952a88e06e4140214bb9bcc65e6fcea5027e41916d11fb70747aa	1993
+v2	NULL	86576bc9b287900ccaee09783c29c4a37f10ddeacd21a80e577f7676c890ddd5	13979
 
 # The public spelling is deliberately not registered during the private beta.
 statement error

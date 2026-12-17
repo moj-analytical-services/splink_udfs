@@ -1,0 +1,180 @@
+# name: test/sql/nickname_tiers.test
+# description: Direct, symmetric name alternatives and cumulative list thresholds
+# group: [sql]
+
+require splink_udfs
+
+statement ok
+PRAGMA enable_verification;
+
+query III
+SELECT _get_nicknames('Matthew', 'high'), _get_nicknames('Matthew', 'medium', 'v2'),
+       _get_nicknames('Matthew', 'v1');
+----
+[matt, matty]	[matt, matty, mat]	[matt, mattie, matty]
+
+query IIIII
+SELECT _nickname_tier('Robert', 'Bob'), _nickname_tier('Robby', 'Robert', 'v2'),
+       _nickname_tier('Bert', 'Robert'), _nickname_tier('Bob', 'Rob'), _nickname_tier('Bob', 'Bob');
+----
+3	2	1	0	0
+
+query IIIIII
+SELECT _nickname_tier('', 'Robert'), _nickname_tier('Robert', 'unknown-person'),
+       _nickname_tier(NULL, 'Bob'), _nickname_tier('Robert', NULL, 'v2'),
+       _get_nicknames(NULL, 'low'), _get_nicknames('', 'medium');
+----
+0	0	NULL	NULL	NULL	[]
+
+query III
+SELECT _nickname_tier('Hidir', 'Hıdır'), _nickname_tier('İbrahim', 'ibrahım'),
+       _nickname_tier('ΑΛΈΞΗΣ', 'Alexis');
+----
+3	2	1
+
+query III
+SELECT _nickname_tier('DAR’YA', 'Daria'), _nickname_tier('A–L', 'Anne-Laure'),
+       _nickname_tier('Jose' || chr(769), 'GIUSEPPE');
+----
+2	2	3
+
+query III
+SELECT _nickname_tier(chr(160) || ' Bob ' || chr(9), 'ROBERT'),
+       _nickname_tier('Bob' || chr(0) || 'x', 'Robert'), _nickname_tier('Bob Smith', 'Robert');
+----
+3	0	0
+
+query III
+SELECT typeof(_nickname_tier('a', 'b')), _nickname_tier('Robert', 'Rob', 'v' || '2'),
+       _get_nicknames('MATTHEW', 'hi' || 'gh');
+----
+INTEGER	3	[matt, matty]
+
+statement ok
+CREATE TEMP TABLE directed AS
+WITH pairs AS (
+  SELECT name_a, name_b, CASE tier WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 END AS score
+  FROM read_csv('data/nicknames/v2.csv', all_varchar=true)
+)
+SELECT name_a AS a, name_b AS b, score FROM pairs
+UNION ALL SELECT name_b, name_a, score FROM pairs;
+
+query III
+SELECT count(*), count(DISTINCT a),
+       count(*) FILTER (WHERE _nickname_tier(a, b, 'v2') IS DISTINCT FROM score
+                           OR _nickname_tier(a, b) IS DISTINCT FROM score)
+FROM directed;
+----
+27958	11512	0
+
+query I
+WITH expected AS (
+    SELECT a, list(b ORDER BY score DESC, b) AS low,
+           list(b ORDER BY score DESC, b) FILTER (score >= 2) AS medium,
+           list(b ORDER BY b) FILTER (score = 3) AS high
+    FROM directed GROUP BY a
+)
+SELECT count(*) FROM expected
+WHERE _get_nicknames(a, 'low', 'v2') IS DISTINCT FROM low
+   OR _get_nicknames(a, 'medium') IS DISTINCT FROM coalesce(medium, []::VARCHAR[])
+   OR _get_nicknames(a, 'high') IS DISTINCT FROM coalesce(high, []::VARCHAR[]);
+----
+0
+
+# Sharing a nickname does not imply a direct relationship.
+query I
+WITH indirect AS (
+    SELECT l.a, r.b FROM directed l JOIN directed r ON l.b = r.a
+    WHERE l.a < r.b
+    EXCEPT SELECT a, b FROM directed
+)
+SELECT count(*) FROM indirect WHERE _nickname_tier(a, b) IS DISTINCT FROM 0;
+----
+0
+
+query I
+SELECT count(*) FROM range(10000) t(i)
+WHERE _nickname_tier(CASE WHEN i % 2 = 0 THEN 'Robert' END, 'Bob', 'v2')
+      IS DISTINCT FROM CASE WHEN i % 2 = 0 THEN 3 END;
+----
+0
+
+statement error
+SELECT _nickname_tier('Bob', 'Robert', 'v1');
+----
+does not support tiers
+
+statement error
+SELECT _get_nicknames('Bob', 'high', 'v1');
+----
+does not support tiers
+
+statement error
+SELECT _get_nicknames('Bob', 'v2');
+----
+minimum tier
+
+statement error
+SELECT _get_nicknames('Bob', 'other', 'v2');
+----
+minimum tier
+
+statement error
+SELECT _get_nicknames('Bob', 'HIGH');
+----
+expected a minimum tier
+
+statement error
+SELECT _nickname_tier('Robert', 'Bob', 'v' || '99') FROM range(0);
+----
+unknown version
+
+statement error
+SELECT _get_nicknames('Bob', NULL) WHERE false;
+----
+version must be a non-NULL constant
+
+statement error
+SELECT CASE WHEN false THEN _nickname_tier('Robert', 'Bob', 'v' || '99') ELSE 0 END;
+----
+unknown version
+
+statement error
+CREATE TEMP VIEW invalid_version AS SELECT _get_nicknames('Robert', 'v' || '99');
+----
+unknown version
+
+statement error
+PREPARE invalid_tier AS SELECT _get_nicknames('Bob', 'bad' || 'tier', 'v2');
+----
+minimum tier
+
+statement error
+SELECT _nickname_tier('Bob', 'Robert', 'v99');
+----
+unknown version
+
+statement error
+SELECT _nickname_tier('Bob', 'Robert', NULL);
+----
+version must be a non-NULL constant
+
+statement error
+SELECT _get_nicknames('Bob', 'low', NULL);
+----
+version must be a non-NULL constant
+
+statement error
+SELECT _get_nicknames('Bob', a, 'v2') FROM directed;
+----
+must be a non-NULL constant
+
+statement error
+SELECT _nickname_tier('Bob', 'Robert', a) FROM directed;
+----
+version must be a non-NULL constant
+
+statement error
+SELECT nickname_tier('Bob', 'Robert');
+----
+does not exist

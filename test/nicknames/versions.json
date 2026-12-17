@@ -25,6 +25,19 @@
       "mapping_count": 3,
       "additions": "fixture-b-add.csv",
       "removals": "fixture-b-remove.csv"
+    },
+    {
+      "version": "fixture_tiers",
+      "parent": null,
+      "baseline": "fixture-tiers.csv",
+      "tiered": true,
+      "behavior": "../../data/nicknames/behavior-v2.json",
+      "behavior_sha256": "39749d46e54ec00e981d4916084c53c3dc484d7ebd8329040d370fb8643f0cbf",
+      "upstream_repository": "synthetic-test-fixture",
+      "upstream_commit": null,
+      "source_file": "fixture-tiers.csv",
+      "mapping_sha256": "6b346568e4b4a49547d83020e252b65608c687773dde183999ee744452e0dc17",
+      "mapping_count": 6
     }
   ]
 }

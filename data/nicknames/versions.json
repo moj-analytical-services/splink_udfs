@@ -13,6 +13,19 @@
       "source_sha256": "c1dbe627feddf6e7bb1cf3d5b3dffcc33bb0b412676d6c804cfed7509adda019",
       "mapping_sha256": "1738f9da93a952a88e06e4140214bb9bcc65e6fcea5027e41916d11fb70747aa",
       "mapping_count": 1993
+    },
+    {
+      "version": "v2",
+      "parent": null,
+      "baseline": "v2.csv",
+      "tiered": true,
+      "behavior": "behavior-v2.json",
+      "behavior_sha256": "39749d46e54ec00e981d4916084c53c3dc484d7ebd8329040d370fb8643f0cbf",
+      "upstream_repository": "moj-analytical-services/splink_udfs",
+      "upstream_commit": null,
+      "source_file": "data/nicknames/v2.csv",
+      "mapping_sha256": "86576bc9b287900ccaee09783c29c4a37f10ddeacd21a80e577f7676c890ddd5",
+      "mapping_count": 13979
     }
   ]
 }
