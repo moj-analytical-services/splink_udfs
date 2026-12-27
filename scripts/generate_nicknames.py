@@ -6,11 +6,14 @@ import hashlib
 import io
 import json
 import re
+import unicodedata
+from collections import defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / 'data/nicknames'
 TARGET = ROOT / 'src/include/nicknames/nickname_data.hpp'
+TIERS = {'low': 1, 'medium': 2, 'high': 3}
 
 
 def sha(data):
@@ -50,21 +53,74 @@ def normalize(text, behavior, nickname=False):
     return ''.join(chr(table.get(ord(c), ord(c) + 32 if 'A' <= c <= 'Z' else ord(c))) for c in text[start:end])
 
 
+def read_tiered(path, version, behavior):
+    if version['parent'] is not None or behavior['direction'] != 'symmetric direct pairs':
+        raise ValueError(f'{path}: expected an independent, symmetric dictionary')
+    if (behavior['id'] != 'nfc-lower-15.1-punctuation-symmetric-tiers-v2'
+            or behavior['ordering'] != 'descending tier then ascending UTF-8 bytes'):
+        raise ValueError(f'{path}: unsupported tiered normalization')
+    for field in ('case_map', 'sigma_context'):
+        keys = [cp for cp, _ in behavior[field]]
+        if not keys or keys != sorted(set(keys)):
+            raise ValueError(f'{path}: invalid {field}')
+    spaces = set(behavior['space_codepoints'])
+    if sorted(spaces) != behavior['space_codepoints']:
+        raise ValueError(f'{path}: invalid space_codepoints')
+    if behavior['sigma_context'][0] != [0, 0] or any(v not in (-1, 0, 1) for _, v in behavior['sigma_context']):
+        raise ValueError(f'{path}: invalid final sigma context')
+    data = path.read_bytes()
+    if sha(data) != version['mapping_sha256']:
+        raise ValueError(f'{path}: dictionary checksum mismatch')
+    if b'\r' in data or not data.endswith(b'\n'):
+        raise ValueError(f'{path}: expected LF line endings')
+    reader = csv.reader(io.StringIO(data.decode('utf8')))
+    if next(reader, None) != ['name_a', 'name_b', 'tier']:
+        raise ValueError(f'{path}: expected name_a,name_b,tier')
+    pairs = {}
+    previous = None
+    table = dict(behavior['case_map'])
+    for a, b, tier in reader:
+        if a >= b or (previous and previous >= (a, b)) or tier not in TIERS:
+            raise ValueError(f'{path}:{reader.line_num}: invalid, duplicate or unsorted pair')
+        for name in (a, b):
+            if (not name or '\0' in name or any(ord(c) in spaces for c in name)
+                    or unicodedata.normalize('NFC', name.translate(table).lower()) != name):
+                raise ValueError(f'{path}:{reader.line_num}: invalid name')
+        pairs[a, b] = TIERS[tier]
+        previous = (a, b)
+    if not pairs or len(pairs) != version['mapping_count']:
+        raise ValueError(f'{path}: dictionary count mismatch')
+    return pairs
+
+
 def load_versions(path, synthetic=False):
     manifest = json.loads(path.read_text())
     if manifest['format'] != 1:
         raise ValueError('Unsupported nickname manifest format')
     versions, states = [], {}
+    pattern = r'fixture_[a-z0-9_]+' if synthetic else r'v[1-9][0-9]*'
+    last_tiered = 0
     for item in manifest['versions']:
         version = dict(item)
         name = version['version']
-        if name in states or (not synthetic and not re.fullmatch(r'v[1-9][0-9]*', name)):
+        if name in states or not re.fullmatch(pattern, name):
             raise ValueError(f'Invalid or duplicate version: {name}')
         behavior_path = path.parent / version['behavior']
         behavior_bytes = behavior_path.read_bytes()
         if sha(behavior_bytes) != version['behavior_sha256']:
             raise ValueError(f'{name}: frozen behavior checksum mismatch')
         behavior = json.loads(behavior_bytes)
+        if version.get('tiered'):
+            if not synthetic:
+                number = int(name[1:])
+                if number <= last_tiered:
+                    raise ValueError('Tiered snapshots must be in increasing version order')
+                last_tiered = number
+            pairs = read_tiered(path.parent / version['baseline'], version, behavior)
+            version.update(behavior_data=behavior, tier_pairs=pairs, additions_data=set(), removals_data=set())
+            versions.append(version)
+            states[name] = pairs
+            continue
         supported = {
             'normalization': 'per-codepoint simple uppercase then lowercase; trim leading/trailing space separators; no accent stripping or NFC',
             'ordering': 'ascending UTF-8 bytes',
@@ -89,7 +145,7 @@ def load_versions(path, synthetic=False):
             removals = set()
             state = set()
         else:
-            if parent not in states:
+            if parent not in states or isinstance(states[parent], dict):
                 raise ValueError(f'{name}: parent must precede this version')
             additions = read_pairs(path.parent / version['additions'])
             removals = read_pairs(path.parent / version['removals'])
@@ -142,8 +198,35 @@ def wrapped_entries(entries, width=100):
     return lines
 
 
+def tiered_arrays(version):
+    graph = defaultdict(list)
+    for (a, b), tier in version['tier_pairs'].items():
+        graph[a].append((b, tier))
+        graph[b].append((a, tier))
+    names = sorted(graph)
+    ids = {n: i for i, n in enumerate(names)}
+    edges, offsets = [], [0]
+    for name in names:
+        neighbours = sorted(graph[name], key=lambda pair: (-pair[1], pair[0]))
+        edges.extend((ids[other], tier) for other, tier in neighbours)
+        offsets.append(len(edges))
+    if len(edges) >= 2**32:
+        raise ValueError('Too many nickname edges')
+    prefix = version['version'].upper()
+    lines = [f'static constexpr const char *{prefix}_NAMES[] = {{']
+    lines += wrapped_entries(cpp_string_literal(n.encode('utf8')) + ',' for n in names)
+    lines += ['};', f'static constexpr uint32_t {prefix}_OFFSETS[] = {{']
+    lines += wrapped_entries(f'{offset},' for offset in offsets)
+    lines += ['};', f'static constexpr TierEdge {prefix}_EDGES[] = {{']
+    lines += wrapped_entries(f'{{{i}, {t}}},' for i, t in edges)
+    lines += ['};', f'static constexpr TierDictionary {prefix} = '
+              f'{{{prefix}_NAMES, {prefix}_OFFSETS, {prefix}_EDGES, {len(names)}}};']
+    return lines
+
+
 def generate(fixtures=None):
     versions, _ = load_versions(DATA / 'versions.json')
+    latest = max(i for i, v in enumerate(versions) if v.get('tiered'))
     if fixtures:
         test_versions, _ = load_versions(fixtures, synthetic=True)
         versions += test_versions
@@ -168,7 +251,10 @@ def generate(fixtures=None):
              'struct Relationship {', '\tuint32_t name;', '\tuint32_t nickname;', '};',
              'struct CharacterMapping {', '\tuint32_t source;', '\tuint32_t target;', '};',
              'struct FrozenBehavior {', '\tconst char *id;', '\tconst CharacterMapping *characters;', '\tidx_t character_count;', '\tconst uint32_t *spaces;', '\tidx_t space_count;', '};',
-             'struct DatasetVersion {', '\tconst char *version;', '\tconst char *repository;', '\tconst char *commit;', '\tconst char *source_file;', '\tconst char *checksum;', '\tconst char *behavior_checksum;', '\tidx_t behavior;', '\tint32_t parent;', '\tidx_t add_offset;', '\tidx_t add_count;', '\tidx_t remove_offset;', '\tidx_t remove_count;', '\tidx_t mapping_count;', '};', '',
+             'struct TierEdge {', '\tuint32_t target;', '\tuint8_t tier;', '};',
+             'struct TierDictionary {', '\tconst char *const *names;', '\tconst uint32_t *offsets;',
+             '\tconst TierEdge *edges;', '\tidx_t count;', '};',
+             'struct DatasetVersion {', '\tconst char *version;', '\tconst char *repository;', '\tconst char *commit;', '\tconst char *source_file;', '\tconst char *checksum;', '\tconst char *behavior_checksum;', '\tidx_t behavior;', '\tint32_t parent;', '\tidx_t add_offset;', '\tidx_t add_count;', '\tidx_t remove_offset;', '\tidx_t remove_count;', '\tidx_t mapping_count;', '\tconst TierDictionary *tiered;', '};', '',
              '// Generated arrays are packed for review; the CSV and manifest are the sources.',
              '// Non-ASCII bytes are escaped so the pool does not depend on compiler source encoding.',
              '// clang-format off', 'static constexpr char STRING_POOL[] =']
@@ -189,13 +275,24 @@ def generate(fixtures=None):
         behavior = behaviors[ident]
         lines.append(f'    {{{quote(ident)}, CASE_MAP_{index}, {len(behavior["case_map"])}, SPACES_{index}, {len(behavior["space_codepoints"])}}},')
     lines += ['};']
+    lines += ['struct SigmaRange { uint32_t start; int8_t context; };',
+              'static constexpr SigmaRange SIGMA_CONTEXT[] = {']
+    lines += wrapped_entries(f'{{{start}, {context}}},' for start, context in
+                             versions[latest]['behavior_data']['sigma_context'])
+    lines += ['};', f'static constexpr idx_t LATEST_TIERED_VERSION = {latest};']
     additions, removals, descriptors = [], [], []
     for version in versions:
         a = sorted((string_ids[x], string_ids[y]) for x, y in version['additions_data'])
         r = sorted((string_ids[x], string_ids[y]) for x, y in version['removals_data'])
         parent = -1 if version['parent'] is None else ids[version['parent']]
-        fields = [quote(version[k]) for k in ('version','upstream_repository','upstream_commit','source_file','mapping_sha256','behavior_sha256')]
+        fields = [quote(version[k]) if version[k] is not None else 'nullptr'
+                  for k in ('version','upstream_repository','upstream_commit','source_file','mapping_sha256','behavior_sha256')]
         fields += list(map(str, [behavior_ids[version['behavior_data']['id']], parent, len(additions), len(a), len(removals), len(r), version['mapping_count']]))
+        if version.get('tiered'):
+            lines += tiered_arrays(version)
+            fields.append('&' + version['version'].upper())
+        else:
+            fields.append('nullptr')
         descriptors.append('    {' + ', '.join(fields) + '},')
         additions += a
         removals += r
@@ -216,6 +313,8 @@ def import_upstream(args):
     if args.parent not in states or not re.fullmatch('[0-9a-f]{40}', args.commit or ''):
         raise ValueError('Specify an existing --parent and exact upstream --commit')
     parent = next(v for v in versions if v['version'] == args.parent)
+    if parent.get('tiered'):
+        raise ValueError('Tiered dictionaries require independent snapshots')
     behavior = parent['behavior_data']
     with args.import_upstream.open(encoding='utf8', newline='') as handle:
         pairs = {(normalize(r['base_given_name'], behavior), normalize(r['nickname'], behavior, True)) for r in csv.DictReader(handle)}
@@ -253,7 +352,7 @@ def main():
             parser.exit(1, 'Generated nickname data is stale; run scripts/generate_nicknames.py\n')
     else:
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(content)
+        args.output.write_bytes(content.encode('utf8'))
 
 
 if __name__ == '__main__':

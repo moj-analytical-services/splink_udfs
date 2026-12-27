@@ -2,14 +2,15 @@
 
 #include "duckdb.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
-#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/scalar_function.hpp"
 // DuckDB 2.0 defines the input and state types in table_function.hpp.
 #if __has_include("duckdb/function/table_function_input.hpp")
 #include "duckdb/function/table_function_input.hpp"
 #endif
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "utf8proc_wrapper.hpp"
 #ifdef SPLINK_NICKNAME_TEST_HEADER
 #include SPLINK_NICKNAME_TEST_HEADER
 #else
@@ -17,6 +18,7 @@
 #endif
 
 #include <algorithm>
+#include <cstring>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -26,7 +28,7 @@
 namespace duckdb {
 namespace nicknames {
 
-// Unicode decoding and case/space tables are frozen independently of the host engine.
+// Case and whitespace tables are frozen. Tiered dictionaries use utf8proc for NFC.
 static uint32_t Decode(const char *data, idx_t size, idx_t &pos) {
 	auto first = uint8_t(data[pos++]);
 	if (first < 128) {
@@ -37,18 +39,18 @@ static uint32_t Decode(const char *data, idx_t size, idx_t &pos) {
 	              : first >= 0xf0 && first <= 0xf4 ? 3
 	                                               : 0;
 	if (!count || pos + count > size) {
-		throw InvalidInputException("_get_nicknames: invalid UTF-8 input");
+		throw InvalidInputException("invalid UTF-8 input");
 	}
 	uint32_t cp = first & (0x7f >> (count + 1));
 	for (idx_t i = 0; i < count; i++) {
 		auto next = uint8_t(data[pos++]);
 		if ((next & 0xc0) != 0x80) {
-			throw InvalidInputException("_get_nicknames: invalid UTF-8 input");
+			throw InvalidInputException("invalid UTF-8 input");
 		}
 		cp = (cp << 6) | (next & 0x3f);
 	}
 	if (cp < (count == 1 ? 128U : count == 2 ? 2048U : 65536U) || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
-		throw InvalidInputException("_get_nicknames: invalid UTF-8 input");
+		throw InvalidInputException("invalid UTF-8 input");
 	}
 	return cp;
 }
@@ -71,6 +73,16 @@ static void Encode(uint32_t cp, string &out) {
 	}
 }
 
+static uint32_t MapCharacter(uint32_t cp, const FrozenBehavior &behavior) {
+	if (cp < 128) {
+		return StringUtil::CharacterToLower(static_cast<char>(cp));
+	}
+	const auto end = behavior.characters + behavior.character_count;
+	auto mapping = std::lower_bound(behavior.characters, end, cp,
+	                                [](const CharacterMapping &entry, uint32_t key) { return entry.source < key; });
+	return mapping != end && mapping->source == cp ? mapping->target : cp;
+}
+
 static string NormalizeName(const string_t &input, const FrozenBehavior &behavior) {
 	const auto data = input.GetData();
 	const auto size = input.GetSize();
@@ -88,9 +100,7 @@ static string NormalizeName(const string_t &input, const FrozenBehavior &behavio
 			ascii = false;
 			break;
 		}
-		if (c >= 'A' && c <= 'Z') {
-			c += 32;
-		}
+		c = StringUtil::CharacterToLower(c);
 	}
 	if (ascii) {
 		return normalized;
@@ -105,21 +115,94 @@ static string NormalizeName(const string_t &input, const FrozenBehavior &behavio
 			}
 			continue;
 		}
-		if (cp >= 'A' && cp <= 'Z') {
-			cp += 32;
-		} else {
-			auto mapping =
-			    std::lower_bound(behavior.characters, behavior.characters + behavior.character_count, cp,
-			                     [](const CharacterMapping &entry, uint32_t key) { return entry.source < key; });
-			if (mapping != behavior.characters + behavior.character_count && mapping->source == cp) {
-				cp = mapping->target;
-			}
-		}
-		Encode(cp, normalized);
+		Encode(MapCharacter(cp, behavior), normalized);
 		significant_end = normalized.size();
 	}
 	normalized.resize(significant_end);
 	return normalized;
+}
+
+static string Compose(const string &input) {
+	std::unique_ptr<char, decltype(&free)> nfc(Utf8Proc::Normalize(input.data(), input.size()), free);
+	if (!nfc) {
+		throw InvalidInputException("Cannot normalize nickname");
+	}
+	return string(nfc.get());
+}
+
+// Final sigma depends on the nearest non-case-ignorable character on each side.
+static bool CasedNeighbour(const string &text, idx_t pos, bool backwards) {
+	while (backwards ? pos > 0 : pos < text.size()) {
+		if (backwards) {
+			do {
+				pos--;
+			} while (pos > 0 && (uint8_t(text[pos]) & 0xc0) == 0x80);
+		}
+		auto end = pos;
+		auto cp = Decode(text.data(), text.size(), end);
+		const auto range = std::upper_bound(std::begin(SIGMA_CONTEXT), std::end(SIGMA_CONTEXT), cp,
+		                                    [](uint32_t key, const SigmaRange &entry) { return key < entry.start; });
+		auto context = std::prev(range)->context;
+		if (context >= 0) {
+			return context == 1;
+		}
+		if (!backwards) {
+			pos = end;
+		}
+	}
+	return false;
+}
+
+static string NormalizeTiered(const string_t &input, const FrozenBehavior &behavior) {
+	const auto data = input.GetData();
+	auto size = input.GetSize();
+	const auto type = Utf8Proc::Analyze(data, size);
+	if (type == UnicodeType::INVALID) {
+		throw InvalidInputException("invalid UTF-8 input");
+	}
+	auto is_space = [&](uint32_t cp) {
+		return std::binary_search(behavior.spaces, behavior.spaces + behavior.space_count, cp);
+	};
+	if (std::memchr(data, 0, size)) {
+		return {};
+	}
+	if (type == UnicodeType::ASCII) {
+		idx_t begin = 0;
+		while (begin < size && is_space(data[begin])) {
+			begin++;
+		}
+		while (size > begin && is_space(data[size - 1])) {
+			size--;
+		}
+		string text(data + begin, size - begin);
+		for (auto &c : text) {
+			c = StringUtil::CharacterToLower(c);
+		}
+		return text;
+	}
+	const auto text = Compose(input.GetString());
+	string result;
+	bool space = false;
+	for (idx_t pos = 0; pos < text.size();) {
+		const auto start = pos;
+		auto cp = Decode(text.data(), text.size(), pos);
+		if (is_space(cp)) {
+			space = !result.empty();
+			continue;
+		}
+		// Dictionary entries are single tokens.
+		if (space) {
+			return {};
+		}
+		if (cp == 0x130) { // Capital dotted I expands to two code points.
+			result += "i\xcc\x87";
+		} else if (cp == 0x3a3 && CasedNeighbour(text, start, true) && !CasedNeighbour(text, pos, false)) {
+			Encode(0x3c2, result);
+		} else {
+			Encode(MapCharacter(cp, behavior), result);
+		}
+	}
+	return Compose(result);
 }
 
 using Pair = std::pair<uint32_t, uint32_t>;
@@ -146,8 +229,39 @@ static std::set<Pair> Reconstruct(idx_t version) {
 
 struct NicknameLookup {
 	explicit NicknameLookup(idx_t version)
-	    : behavior(BEHAVIORS[VERSIONS[version].behavior]),
-	      values(LogicalType::LIST(LogicalType::VARCHAR), VERSIONS[version].mapping_count + 2) {
+	    : behavior(BEHAVIORS[VERSIONS[version].behavior]), tiered(VERSIONS[version].tiered),
+	      values(LogicalType::LIST(LogicalType::VARCHAR),
+	             (tiered ? 3 * tiered->count : VERSIONS[version].mapping_count) + 2) {
+		if (tiered) {
+			LoadTiered(*tiered);
+		} else {
+			LoadLegacy(version);
+		}
+		empty_index = tiered ? 3 * tiered->count : indices.size();
+		null_index = empty_index + 1;
+		FlatVector::SetSize(values, null_index + 1);
+		values.SetValue(empty_index, Value::LIST(LogicalType::VARCHAR, vector<Value> {}));
+		values.SetValue(null_index, Value(LogicalType::LIST(LogicalType::VARCHAR)));
+	}
+
+	void LoadTiered(const TierDictionary &dict) {
+		indices.reserve(dict.count);
+		for (idx_t i = 0; i < dict.count; i++) {
+			indices.emplace(dict.names[i], i);
+			auto edge = dict.offsets[i];
+			vector<Value> children;
+			// Edges are sorted strongest first, so each lower threshold extends the previous list.
+			for (int tier = 3; tier >= 1; tier--) {
+				while (edge < dict.offsets[i + 1] && dict.edges[edge].tier >= tier) {
+					children.emplace_back(dict.names[dict.edges[edge].target]);
+					edge++;
+				}
+				values.SetValue(ListIndex(i, tier), Value::LIST(LogicalType::VARCHAR, children));
+			}
+		}
+	}
+
+	void LoadLegacy(idx_t version) {
 		auto pairs = Reconstruct(version);
 		vector<Value> children;
 		uint32_t previous = UINT32_MAX;
@@ -165,79 +279,165 @@ struct NicknameLookup {
 		if (previous != UINT32_MAX) {
 			values.SetValue(indices.size() - 1, Value::LIST(LogicalType::VARCHAR, std::move(children)));
 		}
-		empty_index = indices.size();
-		null_index = empty_index + 1;
-		FlatVector::SetSize(values, null_index + 1);
-		values.SetValue(empty_index, Value::LIST(LogicalType::VARCHAR, vector<Value> {}));
-		values.SetValue(null_index, Value(LogicalType::LIST(LogicalType::VARCHAR)));
 	}
+
+	idx_t ListIndex(idx_t id, int tier) const {
+		return tiered ? id * 3 + (3 - tier) : id;
+	}
+
+	idx_t Find(const string_t &name) const {
+		auto found = indices.find(tiered ? NormalizeTiered(name, behavior) : NormalizeName(name, behavior));
+		return found == indices.end() ? empty_index : found->second;
+	}
+
+	int32_t Tier(const string_t &a, const string_t &b) const {
+		auto i = Find(a);
+		auto j = Find(b);
+		if (i == empty_index || j == empty_index || i == j) {
+			return 0;
+		}
+		const auto offsets = tiered->offsets;
+		if (offsets[i + 1] - offsets[i] > offsets[j + 1] - offsets[j]) {
+			std::swap(i, j);
+		}
+		for (auto k = offsets[i]; k < offsets[i + 1]; k++) {
+			if (tiered->edges[k].target == j) {
+				return tiered->edges[k].tier;
+			}
+		}
+		return 0;
+	}
+
 	const FrozenBehavior &behavior;
+	const TierDictionary *tiered;
 	std::unordered_map<string, idx_t> indices;
 	Vector values;
 	idx_t empty_index, null_index;
 };
 
-static std::shared_ptr<const NicknameLookup> GetLookup(idx_t version) {
-	static std::mutex mutex;
-	static vector<std::pair<idx_t, std::shared_ptr<const NicknameLookup>>> cache;
+// Keep the cached vectors with the registered functions so they are released before DuckDB's allocator.
+struct NicknameLookupCache : ScalarFunctionInfo {
+	std::shared_ptr<const NicknameLookup> GetLookup(idx_t version) {
 #ifdef SPLINK_NICKNAME_TEST_HEADER
-	constexpr idx_t capacity = 1; // Exercise eviction while queries retain their bind data.
+		constexpr idx_t capacity = 1; // Exercise eviction while queries retain their bind data.
 #else
-	constexpr idx_t capacity = 4;
+		constexpr idx_t capacity = 4;
 #endif
-	std::lock_guard<std::mutex> guard(mutex);
-	for (idx_t i = 0; i < cache.size(); i++) {
-		if (cache[i].first == version) {
-			auto entry = cache[i];
-			cache.erase(cache.begin() + static_cast<ptrdiff_t>(i));
-			cache.push_back(entry);
-			return entry.second;
+		std::lock_guard<std::mutex> guard(mutex);
+		for (idx_t i = 0; i < cache.size(); i++) {
+			if (cache[i].first == version) {
+				auto entry = cache[i];
+				cache.erase(cache.begin() + static_cast<ptrdiff_t>(i));
+				cache.push_back(entry);
+				return entry.second;
+			}
 		}
+		auto lookup = std::make_shared<const NicknameLookup>(version);
+		if (cache.size() == capacity) {
+			cache.erase(cache.begin());
+		}
+		cache.emplace_back(version, lookup);
+		return lookup;
 	}
-	auto lookup = std::make_shared<const NicknameLookup>(version);
-	if (cache.size() == capacity) {
-		cache.erase(cache.begin());
-	}
-	cache.emplace_back(version, lookup);
-	return lookup;
-}
+
+private:
+	std::mutex mutex;
+	vector<std::pair<idx_t, std::shared_ptr<const NicknameLookup>>> cache;
+};
 
 struct NicknameBindData : FunctionData {
-	NicknameBindData(idx_t version_p, std::shared_ptr<const NicknameLookup> lookup_p)
-	    : version(version_p), lookup(std::move(lookup_p)) {
+	NicknameBindData(BindScalarFunctionInput &input, idx_t version_p, int tier_p)
+	    : version(version_p), tier(tier_p),
+	      lookup(input.GetBoundFunction().GetExtraFunctionInfo().Cast<NicknameLookupCache>().GetLookup(version)) {
 	}
 	unique_ptr<FunctionData> Copy() const override {
-		return make_uniq<NicknameBindData>(version, lookup);
+		return make_uniq<NicknameBindData>(*this);
 	}
 	bool Equals(const FunctionData &other) const override {
-		return version == other.Cast<NicknameBindData>().version;
+		const auto &rhs = other.Cast<NicknameBindData>();
+		return version == rhs.version && tier == rhs.tier;
 	}
 	idx_t version;
+	int tier;
 	std::shared_ptr<const NicknameLookup> lookup;
 };
 
-static unique_ptr<FunctionData> Bind(BindScalarFunctionInput &input) {
-	auto &argument = *input.GetArguments()[1];
-	if (!argument.IsFoldable()) {
-		throw BinderException("_get_nicknames: version must be a non-NULL constant resolved during binding");
+static string ReadOption(BindScalarFunctionInput &input, idx_t index, const char *name) {
+	const auto &arg = *input.GetArguments()[index];
+	if (!arg.IsFoldable()) {
+		throw BinderException("%s must be a non-NULL constant resolved during binding", name);
 	}
-	auto value = ExpressionExecutor::EvaluateScalar(input.GetClientContext(), argument);
+	auto value = arg.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT
+	                 ? arg.Cast<BoundConstantExpression>().GetValue()
+	                 : input.GetConstant(index);
 	if (value.IsNull()) {
-		throw BinderException("_get_nicknames: version must be a non-NULL constant");
+		throw BinderException("%s must be a non-NULL constant", name);
 	}
-	auto requested = value.GetValue<string>();
-	string available;
+	return value.GetValue<string>();
+}
+
+static optional_idx FindVersion(const string &requested) {
 	for (idx_t i = 0; i < std::size(VERSIONS); i++) {
 		if (requested == VERSIONS[i].version) {
-			return make_uniq<NicknameBindData>(i, GetLookup(i));
+			return i;
 		}
-		available += (i ? ", " : "") + string(VERSIONS[i].version);
 	}
-	throw BinderException("_get_nicknames: unknown version '%s'; available versions: %s", requested, available);
+	return optional_idx();
+}
+
+static idx_t TieredVersion(BindScalarFunctionInput &input) {
+	if (input.GetArguments().size() == 2) {
+		return LATEST_TIERED_VERSION;
+	}
+	const auto requested = ReadOption(input, 2, "version");
+	const auto version = FindVersion(requested);
+	if (!version.IsValid()) {
+		throw BinderException("unknown version '%s'; see nickname_lookup_versions()", requested);
+	}
+	if (!VERSIONS[version.GetIndex()].tiered) {
+		throw BinderException("version '%s' does not support tiers", requested);
+	}
+	return version.GetIndex();
+}
+
+static unique_ptr<FunctionData> BindList(BindScalarFunctionInput &input) {
+	const bool legacy_allowed = input.GetArguments().size() == 2;
+	const auto arg = ReadOption(input, 1, legacy_allowed ? "minimum tier or version" : "minimum tier");
+	const int tier = arg == "high" ? 3 : arg == "medium" ? 2 : arg == "low" ? 1 : 0;
+	if (tier) {
+		return make_uniq<NicknameBindData>(input, TieredVersion(input), tier);
+	}
+	if (legacy_allowed) {
+		const auto version = FindVersion(arg);
+		if (!version.IsValid()) {
+			throw BinderException("unknown version or tier '%s'; expected a minimum tier ('high', 'medium', 'low') "
+			                      "or a legacy version",
+			                      arg);
+		}
+		if (!VERSIONS[version.GetIndex()].tiered) {
+			return make_uniq<NicknameBindData>(input, version.GetIndex(), 0);
+		}
+	}
+	throw BinderException("expected a minimum tier of 'high', 'medium' or 'low'");
+}
+
+static unique_ptr<FunctionData> BindTier(BindScalarFunctionInput &input) {
+	return make_uniq<NicknameBindData>(input, TieredVersion(input), 0);
+}
+
+static const NicknameBindData &Options(ExpressionState &state) {
+	return state.expr.Cast<BoundFunctionExpression>().BindInfo()->Cast<NicknameBindData>();
+}
+
+static void ExecuteTier(DataChunk &args, ExpressionState &state, Vector &result) {
+	const auto &lookup = *Options(state).lookup;
+	BinaryExecutor::Execute<string_t, string_t, int32_t>(args.data[0], args.data[1], result,
+	                                                     [&](string_t a, string_t b) { return lookup.Tier(a, b); });
 }
 
 static void Execute(DataChunk &args, ExpressionState &state, Vector &result) {
-	const auto &lookup = *state.expr.Cast<BoundFunctionExpression>().BindInfo()->Cast<NicknameBindData>().lookup;
+	const auto &bind = Options(state);
+	const auto &lookup = *bind.lookup;
 	UnifiedVectorFormat input;
 	args.data[0].ToUnifiedFormat(input);
 	const auto names = UnifiedVectorFormat::GetData<string_t>(input);
@@ -246,8 +446,8 @@ static void Execute(DataChunk &args, ExpressionState &state, Vector &result) {
 		auto index = input.sel->get_index(row);
 		idx_t match = lookup.null_index;
 		if (input.validity.RowIsValid(index)) {
-			auto found = lookup.indices.find(NormalizeName(names[index], lookup.behavior));
-			match = found == lookup.indices.end() ? lookup.empty_index : found->second;
+			auto id = lookup.Find(names[index]);
+			match = id == lookup.empty_index ? id : lookup.ListIndex(id, bind.tier);
 		}
 		selected.set_index(row, match);
 	}
@@ -281,7 +481,7 @@ static void VersionsExecute(ClientContext &, TableFunctionInput &input, DataChun
 		                        v.source_file,      v.checksum,   BEHAVIORS[v.behavior].id,
 		                        v.behavior_checksum};
 		for (idx_t col = 0; col < std::size(fields); col++) {
-			output.data[col].SetValue(count, Value(fields[col]));
+			output.data[col].SetValue(count, fields[col] ? Value(fields[col]) : Value(LogicalType::VARCHAR));
 		}
 		output.data[7].SetValue(count++, Value::BIGINT(static_cast<int64_t>(v.mapping_count)));
 	}
@@ -292,12 +492,25 @@ static void VersionsExecute(ClientContext &, TableFunctionInput &input, DataChun
 }
 
 static void Register(ExtensionLoader &loader) {
-	ScalarFunction function("_get_nicknames", {LogicalType::VARCHAR, LogicalType::VARCHAR},
-	                        LogicalType::LIST(LogicalType::VARCHAR), Execute);
-	function.SetBindCallback(Bind);
-	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-	function.SetFallible();
-	loader.RegisterFunction(function);
+	ScalarFunctionSet lists("_get_nicknames"), tiers("_nickname_tier");
+	auto cache = make_shared_ptr<NicknameLookupCache>();
+	for (idx_t arity : {2, 3}) {
+		vector<LogicalType> arguments(arity, LogicalType::VARCHAR);
+		ScalarFunction list(arguments, LogicalType::LIST(LogicalType::VARCHAR), Execute);
+		list.SetBindCallback(BindList);
+		list.SetExtraFunctionInfo(cache);
+		list.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		list.SetFallible();
+		lists.AddFunction(std::move(list));
+		ScalarFunction tier(arguments, LogicalType::INTEGER, ExecuteTier);
+		tier.SetBindCallback(BindTier);
+		tier.SetExtraFunctionInfo(cache);
+		tier.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		tier.SetFallible();
+		tiers.AddFunction(std::move(tier));
+	}
+	loader.RegisterFunction(lists);
+	loader.RegisterFunction(tiers);
 	loader.RegisterFunction(TableFunction("nickname_lookup_versions", {}, VersionsExecute, VersionsBind, VersionsInit));
 }
 
