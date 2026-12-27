@@ -1,4 +1,5 @@
 """Run with a local extension path, matching DuckDB Python package and PyArrow."""
+
 import argparse
 import struct
 from pathlib import Path
@@ -17,8 +18,11 @@ def arrow_input(raw):
 def check(connection):
     for name in (b'\x85Robert', b'\xa0Robert', b'Robert\xa0', b'Bob\0\xff', b'\xff'):
         connection.register('names', arrow_input(name))
-        for expr in ("_get_nicknames(name, 'low')", "_nickname_tier(name, 'Bob')",
-                     "_nickname_tier('unknown-person', name)"):
+        for expr in (
+            "_get_nicknames(name, 'low')",
+            "_nickname_tier(name, 'Bob')",
+            "_nickname_tier('unknown-person', name)",
+        ):
             try:
                 connection.execute(f"SELECT {expr} FROM names").fetchall()
             except duckdb.InvalidInputException as error:
