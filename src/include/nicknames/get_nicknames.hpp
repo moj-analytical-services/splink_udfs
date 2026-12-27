@@ -311,33 +311,40 @@ struct NicknameLookup {
 	idx_t empty_index, null_index;
 };
 
-static std::shared_ptr<const NicknameLookup> GetLookup(idx_t version) {
-	static std::mutex mutex;
-	static vector<std::pair<idx_t, std::shared_ptr<const NicknameLookup>>> cache;
+// Keep the cached vectors with the registered functions so they are released before DuckDB's allocator.
+struct NicknameLookupCache : ScalarFunctionInfo {
+	std::shared_ptr<const NicknameLookup> GetLookup(idx_t version) {
 #ifdef SPLINK_NICKNAME_TEST_HEADER
-	constexpr idx_t capacity = 1; // Exercise eviction while queries retain their bind data.
+		constexpr idx_t capacity = 1; // Exercise eviction while queries retain their bind data.
 #else
-	constexpr idx_t capacity = 4;
+		constexpr idx_t capacity = 4;
 #endif
-	std::lock_guard<std::mutex> guard(mutex);
-	for (idx_t i = 0; i < cache.size(); i++) {
-		if (cache[i].first == version) {
-			auto entry = cache[i];
-			cache.erase(cache.begin() + static_cast<ptrdiff_t>(i));
-			cache.push_back(entry);
-			return entry.second;
+		std::lock_guard<std::mutex> guard(mutex);
+		for (idx_t i = 0; i < cache.size(); i++) {
+			if (cache[i].first == version) {
+				auto entry = cache[i];
+				cache.erase(cache.begin() + static_cast<ptrdiff_t>(i));
+				cache.push_back(entry);
+				return entry.second;
+			}
 		}
+		auto lookup = std::make_shared<const NicknameLookup>(version);
+		if (cache.size() == capacity) {
+			cache.erase(cache.begin());
+		}
+		cache.emplace_back(version, lookup);
+		return lookup;
 	}
-	auto lookup = std::make_shared<const NicknameLookup>(version);
-	if (cache.size() == capacity) {
-		cache.erase(cache.begin());
-	}
-	cache.emplace_back(version, lookup);
-	return lookup;
-}
+
+private:
+	std::mutex mutex;
+	vector<std::pair<idx_t, std::shared_ptr<const NicknameLookup>>> cache;
+};
 
 struct NicknameBindData : FunctionData {
-	NicknameBindData(idx_t version_p, int tier_p) : version(version_p), tier(tier_p), lookup(GetLookup(version_p)) {
+	NicknameBindData(BindScalarFunctionInput &input, idx_t version_p, int tier_p)
+	    : version(version_p), tier(tier_p),
+	      lookup(input.GetBoundFunction().GetExtraFunctionInfo().Cast<NicknameLookupCache>().GetLookup(version)) {
 	}
 	unique_ptr<FunctionData> Copy() const override {
 		return make_uniq<NicknameBindData>(*this);
@@ -394,7 +401,7 @@ static unique_ptr<FunctionData> BindList(BindScalarFunctionInput &input) {
 	const auto arg = ReadOption(input, 1, legacy_allowed ? "minimum tier or version" : "minimum tier");
 	const int tier = arg == "high" ? 3 : arg == "medium" ? 2 : arg == "low" ? 1 : 0;
 	if (tier) {
-		return make_uniq<NicknameBindData>(TieredVersion(input), tier);
+		return make_uniq<NicknameBindData>(input, TieredVersion(input), tier);
 	}
 	if (legacy_allowed) {
 		const auto version = FindVersion(arg);
@@ -404,14 +411,14 @@ static unique_ptr<FunctionData> BindList(BindScalarFunctionInput &input) {
 			                      arg);
 		}
 		if (!VERSIONS[version.GetIndex()].tiered) {
-			return make_uniq<NicknameBindData>(version.GetIndex(), 0);
+			return make_uniq<NicknameBindData>(input, version.GetIndex(), 0);
 		}
 	}
 	throw BinderException("expected a minimum tier of 'high', 'medium' or 'low'");
 }
 
 static unique_ptr<FunctionData> BindTier(BindScalarFunctionInput &input) {
-	return make_uniq<NicknameBindData>(TieredVersion(input), 0);
+	return make_uniq<NicknameBindData>(input, TieredVersion(input), 0);
 }
 
 static const NicknameBindData &Options(ExpressionState &state) {
@@ -482,15 +489,18 @@ static void VersionsExecute(ClientContext &, TableFunctionInput &input, DataChun
 
 static void Register(ExtensionLoader &loader) {
 	ScalarFunctionSet lists("_get_nicknames"), tiers("_nickname_tier");
+	auto cache = make_shared_ptr<NicknameLookupCache>();
 	for (idx_t arity : {2, 3}) {
 		vector<LogicalType> arguments(arity, LogicalType::VARCHAR);
 		ScalarFunction list(arguments, LogicalType::LIST(LogicalType::VARCHAR), Execute);
 		list.SetBindCallback(BindList);
+		list.SetExtraFunctionInfo(cache);
 		list.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 		list.SetFallible();
 		lists.AddFunction(std::move(list));
 		ScalarFunction tier(arguments, LogicalType::INTEGER, ExecuteTier);
 		tier.SetBindCallback(BindTier);
+		tier.SetExtraFunctionInfo(cache);
 		tier.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 		tier.SetFallible();
 		tiers.AddFunction(std::move(tier));

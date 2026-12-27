@@ -168,14 +168,15 @@ def runtime_checks(library, extension):
                                    ("ΑΣ'Α", 'sigmatest', 2), ('Α-Σ', 'compound', 3)]:
             sql = f"SELECT _nickname_tier({literal(name)}, {literal(other)}, 'fixture_tiers')"
             assert a.query(sql, True)[2] == [[str(score)]], name
-        # The test build's one-entry cache evicts A when B binds. Prepared queries
-        # retain A's shared pointer, and both versions execute concurrently.
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             tasks = [pool.submit(db.query, f"SELECT count(*) FROM range(10000) WHERE len(_get_nicknames(range::VARCHAR, '{version}'))=0", True) for db, version in ((a, 'fixture_a'), (b, 'fixture_b'))]
             for task in tasks:
                 assert task.result()[2] == [['10000']]
         a.query("PREPARE lookup_a AS SELECT count(*) FROM range(10000) WHERE _get_nicknames(CASE WHEN range%2=0 THEN 'Robert' ELSE '  ROBERT  ' END, 'fixture_a') = ['bob','rob']")
         b.query("PREPARE lookup_b AS SELECT count(*) FROM range(10000) WHERE _get_nicknames(CASE WHEN range%2=0 THEN 'Robert' ELSE '  ROBERT  ' END, 'fixture_b') = ['bobby','rob']")
+        # Evict each version from its database's one-entry cache before executing the prepared queries.
+        a.query("SELECT _get_nicknames('Robert','fixture_b')")
+        b.query("SELECT _get_nicknames('Robert','fixture_a')")
         def run(db, statement):
             for _ in range(50):
                 assert db.query(statement, True)[2] == [['10000']]
@@ -192,6 +193,7 @@ def runtime_checks(library, extension):
                   AND list_contains(_get_nicknames(name, 'high', '{version}'), 'bob') = ({score}=3)""")
         # Evict both tiered dictionaries while the prepared statements retain their lookups.
         a.query("SELECT _get_nicknames('Alice','fixture_a')")
+        b.query("SELECT _get_nicknames('Alice','fixture_a')")
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             tasks = [pool.submit(run, db, 'EXECUTE check_tiers') for db in (a, b)]
             for task in tasks:
@@ -202,7 +204,7 @@ def runtime_checks(library, extension):
         result = Result()
         try:
             assert not a.lib.duckdb_query(a.connection, b"SELECT _get_nicknames(name,'fixture_a') FROM (VALUES ('Alice'),('Robert')) t(name)", c.byref(result))
-            b.query("SELECT _get_nicknames('Robert','fixture_b')")
+            a.query("SELECT _get_nicknames('Robert','fixture_b')")
             signatures = {
                 'duckdb_result_get_chunk': (c.c_void_p, [Result, c.c_uint64]),
                 'duckdb_data_chunk_get_vector': (c.c_void_p, [c.c_void_p, c.c_uint64]),
