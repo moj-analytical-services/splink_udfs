@@ -4,11 +4,11 @@
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/scalar_function.hpp"
-#include "duckdb/function/table_function.hpp"
 // DuckDB 2.0 defines the input and state types in table_function.hpp.
 #if __has_include("duckdb/function/table_function_input.hpp")
 #include "duckdb/function/table_function_input.hpp"
 #endif
+#include "duckdb/function/table_function.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #ifdef SPLINK_NICKNAME_TEST_HEADER
 #include SPLINK_NICKNAME_TEST_HEADER
