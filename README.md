@@ -13,7 +13,7 @@ LOAD splink_udfs;
 SELECT soundex('Robert'); -- returns 'R163'
 ```
 
-This branch targets the upcoming DuckDB 2.0 release (`v2.0-cyanoptera`). The community descriptor currently points to the older revision [`cf00056`](https://github.com/moj-analytical-services/splink_udfs/commit/cf00056f887486d0aee0a853a764f9775aa40438); installing from community does not install this branch. This branch intentionally removes `build_suffix_trie` and `find_address`, which are still present in the older published revision.
+This branch targets DuckDB 2.0.1. The community descriptor currently points to the older revision [`cf00056`](https://github.com/moj-analytical-services/splink_udfs/commit/cf00056f887486d0aee0a853a764f9775aa40438); installing from community does not install this branch. This branch intentionally removes `build_suffix_trie` and `find_address`, which are still present in the older published revision.
 
 For a locally built extension, use the matching DuckDB binary with unsigned extensions enabled:
 
@@ -141,9 +141,67 @@ make test
 
 You’ll find the test cases in the `test/sql/` directory.
 
+## Leiden CPM clustering (native only)
+
+```text
+leiden_cpm_list(STRUCT(src BIGINT, dst BIGINT, weight DOUBLE)[],
+                resolution DOUBLE, seed BIGINT)
+    -> STRUCT(node_id BIGINT, cluster_id BIGINT)[]
+```
+
+Pass one list of unique undirected edges per connected component. Endpoints
+can be any signed BIGINT. Reversed duplicates, self-loops, NULL edge elements
+or fields, and weights outside the finite interval `[0,1]` are errors. A NULL
+or empty list returns `[]`. Resolution and seed must be foldable non-NULL query
+constants (including bound parameters); resolution must be finite and positive.
+
+The result contains one row per endpoint, in node-ID order. Each cluster is
+labelled by its smallest original node ID. The solver uses two Leiden CPM
+iterations, beta `0.01`, and PCG32 seeded from the supplied seed and the
+component's smallest node ID. Input order and edge orientation do not affect
+the result.
+
+Use DuckDB's built-in `list` aggregate and then unnest the memberships:
+
+```sql
+WITH grouped AS (
+    SELECT component_id,
+           list(struct_pack(src := src::BIGINT, dst := dst::BIGINT,
+                            weight := weight::DOUBLE)) AS edges
+    FROM component_edges
+    GROUP BY component_id
+), clustered AS (
+    SELECT component_id, unnest(leiden_cpm_list(edges, 0.5, 42)) AS member
+    FROM grouped
+), memberships AS (
+    SELECT component_id, member.node_id AS node_id, member.cluster_id AS cluster_id
+    FROM clustered
+)
+SELECT component_id, node_id, cluster_id FROM memberships
+UNION ALL
+-- Include nodes absent from the edge lists without inventing self-loops.
+SELECT n.component_id, n.node_id, n.node_id
+FROM all_nodes n
+ANTI JOIN memberships m USING (component_id, node_id);
+```
+
+DuckDB can spill the grouped aggregation, and different components can run on
+different workers. A single component's input list, native graph and scratch
+allocations, and its membership result must still fit in memory; the native
+solver does not spill. `memory_limit` is not a process RSS cap. Reduce worker
+count if several large components overlap. Cancellation may wait for a native
+call to return. The default per-component caps are 2,000,000 edges and 200,000
+vertices; override with positive integer process environment variables
+`SPLINK_GRAPH_MAX_EDGES` and `SPLINK_GRAPH_MAX_VERTICES` before the extension
+first loads.
+
+Leiden is built on native targets. Emscripten omits the function entirely and
+does not build or link igraph; the existing functions remain available.
+
 ## Build Instructions
 
-Build with CMake, Ninja and a C++ compiler. Initialise the pinned submodules first; this branch pins DuckDB to a commit on `v2.0-cyanoptera` and uses the current extension CI tools:
+Build with CMake, Ninja and a C++ compiler. Initialise the submodules pinned
+to DuckDB `v2.0.1` and the extension's other dependencies:
 
 ```bash
 git submodule update --init --recursive
@@ -153,10 +211,12 @@ make test
 
 This produces:
 
-* `build/release/duckdb` — DuckDB shell with extension loaded
+* `build/release/duckdb` — DuckDB shell
 * `build/release/extension/splink_udfs/splink_udfs.duckdb_extension` — loadable binary
 
-To run the statically linked extension:
+For a shell with `splink_udfs` linked in, add
+`EXT_FLAGS='-DSTATICALLY_LINK_EXTENSIONS="core_functions parquet json icu splink_udfs"'`
+to `GEN=ninja make release`, then run:
 
 ```bash
 ./build/release/duckdb
@@ -164,18 +224,15 @@ To run the statically linked extension:
 
 ### Preparing the DuckDB 2.0 community build
 
-CI builds this branch against `v2.0-cyanoptera` across the default distribution platforms, and also checks compatibility with DuckDB `main`. It does not publish extensions.
-
-After committing and pushing the compatibility changes and verifying CI, submit a PR to [`duckdb/community-extensions`](https://github.com/duckdb/community-extensions/blob/main/extensions/splink_udfs/description.yml) adding `repo.ref_next` with the tested commit SHA. Leave `repo.ref` unchanged so existing DuckDB releases continue to use the current published source. The intentional removal of `build_suffix_trie` and `find_address` should be included in that PR's release notes. See the [community extension update guide](https://github.com/duckdb/community-extensions/blob/main/UPDATING.md#update-path-before-duckdb-release).
+The CI workflow targets `v2.0.1` across the full matrix and also checks DuckDB
+`main`. This port does not publish a release or change a Community Extensions
+ref. Before releasing, verify the matrix and the
+[corresponding-source download arrangements](THIRD_PARTY_NOTICES.md#binary-downloads).
 
 ## License
 
-**splink_udfs** is primarily licensed under the [MIT License](LICENSE).
-
-
-
-**Exception:**
-The Double Metaphone implementation in `src/phonetics/double_metaphone.cpp` (and its accompanying header) is a literal C++ translation of `org.apache.commons.codec.language.DoubleMetaphone` see [here](https://javadoc.io/doc/commons-codec/commons-codec/1.6/org/apache/commons/codec/language/DoubleMetaphone.html) and is therefore licensed separately under the [Apache License 2.0](LICENSE-APACHE). See the top of `double_metaphone.cpp` for the full Apache header, and the project’s `NOTICE` file for attribution details.
-
-
-**RapidFuzz‑CPP** is MIT‑licensed implementation of Levenshtein families of algorithms.  Source is vendored under `third_party/rapidfuzz` and its license is [here](LICENSE_RAPIDFUZZ)
+The native `splink_udfs` extension combined with igraph is licensed under
+[GPL-3.0-or-later](LICENSE). Existing MIT and Apache-2.0 grants and notices are
+retained, as is igraph's GPL-2.0-or-later license. WASM does not include igraph. See
+[third-party notices](THIRD_PARTY_NOTICES.md). The separate Splink Python
+package remains MIT-licensed.
